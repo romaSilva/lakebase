@@ -10,6 +10,13 @@ def generate_users(n: int) -> list[tuple]:
         for _ in range(n)
     ]
 
+def generate_projects(owner_ids: list[str], n: int) -> list[tuple]:
+    fake = Faker()
+    return [
+        (str(uuid.uuid4()), random.choice(owner_ids), fake.bs().title())
+        for _ in range(n)
+    ]
+
 def fetch_owner_ids(dsn: str, n: int) -> list[str]:
     conn = psycopg2.connect(dsn)
     try:
@@ -18,10 +25,3 @@ def fetch_owner_ids(dsn: str, n: int) -> list[str]:
             return [row[0] for row in cur.fetchall()]
     finally:
         conn.close()
-
-def generate_projects(owner_ids: list[str], n: int) -> list[tuple]:
-    fake = Faker()
-    return [
-        (str(uuid.uuid4()), random.choice(owner_ids), fake.bs().title())
-        for _ in range(n)
-    ]

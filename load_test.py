@@ -4,9 +4,10 @@ import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import psycopg2
-from psycopg2 import extras
 from dotenv import load_dotenv
 from db_utils import fetch_owner_ids, generate_projects, generate_users
+from insert_users import insert_users_records
+from insert_projects import insert_projects_records
 
 load_dotenv()
 
@@ -18,36 +19,31 @@ ROUNDS = 3             # number of sustained load waves
 OWNER_POOL_SIZE = 1_000
 # ───────────────────────────────────────────────────────────────────────────────
 
-def insert_worker(dsn: str, owner_ids: list, n: int, page_size: int, worker_id: int) -> dict:
+def insert_worker(dsn: str, owner_ids: list, n: int, page_size: int) -> dict:
     users = generate_users(n)
     projects = generate_projects(owner_ids, n)
 
     conn = psycopg2.connect(dsn)
     try:
         t0 = time.perf_counter()
+
         with conn:
             with conn.cursor() as cur:
-                extras.execute_values(
-                    cur,
-                    "INSERT INTO users (id, email, username) VALUES %s",
-                    users,
-                    page_size=page_size,
-                )
-                users_elapsed = time.perf_counter() - t0
 
-                extras.execute_values(
-                    cur,
-                    "INSERT INTO projects (id, owner_id, name) VALUES %s",
-                    projects,
-                    page_size=page_size,
-                )
-                projects_elapsed = time.perf_counter() - t0
+                users_start = time.perf_counter()
+                insert_users_records(cur, users, page_size)
+                users_elapsed = time.perf_counter() - users_start
+
+                projects_start = time.perf_counter()
+                insert_projects_records(cur, projects, page_size)
+                projects_elapsed = time.perf_counter() - projects_start
+
         total_elapsed = time.perf_counter() - t0
+
     finally:
         conn.close()
 
     return {
-        "worker_id": worker_id,
         "users_rows": n,
         "users_elapsed_s": users_elapsed,
         "projects_rows": n,
@@ -63,8 +59,8 @@ def print_round_stats(round_num: int, results: list[dict]) -> tuple:
     total_projects = sum(r["projects_rows"] for r in results)
     wall_clock = max(r["total_elapsed_s"] for r in results)
 
-    users_throughput = total_users / wall_clock
-    projects_throughput = total_projects / wall_clock
+    users_throughput = total_users / sum(users_elapsed)
+    projects_throughput = total_projects / sum(projects_elapsed)
 
     print(f"\n  Round {round_num} results:")
     print(f"    Workers        : {len(results)}")
@@ -114,7 +110,7 @@ def main():
 
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             futures = {
-                pool.submit(insert_worker, dsn, owner_ids, RECORDS_PER_WORKER, PAGE_SIZE, wid): wid
+                pool.submit(insert_worker, dsn, owner_ids, RECORDS_PER_WORKER, PAGE_SIZE): wid
                 for wid in range(1, WORKERS + 1)
             }
             for future in as_completed(futures):
@@ -128,11 +124,6 @@ def main():
     overall_elapsed = time.perf_counter() - overall_start
     print("\n" + "=" * 60)
     print("Load test complete.")
-    print(f"  Total users inserted    : {cumulative_users:,}")
-    print(f"  Total projects inserted : {cumulative_projects:,}")
-    print(f"  Total wall-clock        : {overall_elapsed:.2f}s")
-    print(f"  Users overall throughput    : {cumulative_users / overall_elapsed:,.0f} rows/sec")
-    print(f"  Projects overall throughput : {cumulative_projects / overall_elapsed:,.0f} rows/sec")
 
 
 if __name__ == "__main__":

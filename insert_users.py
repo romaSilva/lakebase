@@ -4,12 +4,20 @@ import os
 import psycopg2
 from psycopg2 import extras
 from dotenv import load_dotenv
-from faker import Faker
 from db_utils import generate_users
 
 load_dotenv()
 
 NUM_RECORDS = 10_000
+
+
+def insert_users_records(cur, users: list, page_size: int = 1_000) -> None:
+    extras.execute_values(
+        cur,
+        "INSERT INTO users (id, email, username) VALUES %s",
+        users,
+        page_size=page_size,
+    )
 
 
 def main():
@@ -26,11 +34,7 @@ def main():
     try:
         with conn:
             with conn.cursor() as cur:
-                extras.execute_values(
-                    cur,
-                    "INSERT INTO users (id, email, username) VALUES %s",
-                    users,
-                )
+                insert_users_records(cur, users)
         print(f"Inserted {NUM_RECORDS} records into users.")
     finally:
         conn.close()
