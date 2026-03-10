@@ -16,7 +16,7 @@ ALL_TABLES = ["users", "projects", "tasks"]
 load_dotenv()
 
 # ── Knobs ──────────────────────────────────────────────────────────────────────
-WORKERS = 50           # concurrent DB connections
+WORKERS = 10           # concurrent DB connections
 RECORDS_PER_WORKER = 10_000  # rows each worker inserts per round
 PAGE_SIZE = 1_000      # rows per execute_values round-trip
 ROUNDS = 3             # number of sustained load waves
@@ -89,15 +89,15 @@ def print_round_stats(round_num: int, results: list[dict], tables: frozenset[str
 
         elapsed = [r[table]["elapsed_s"] for r in results]
         total_rows = sum(r[table]["rows"] for r in results)
-        throughput = total_rows / sum(elapsed)
+        throughput = total_rows / wall_clock
         totals[table] = total_rows
 
         p50 = percentile(elapsed, 0.50)
         p95 = percentile(elapsed, 0.95)
         p99 = percentile(elapsed, 0.99)
 
-        print(f"    {table.capitalize()} inserted  : {total_rows:,}")
-        print(f"    {table.capitalize()} throughput : {throughput:,.0f} rows/sec")
+        print(f"    {table.capitalize()} inserted          : {total_rows:,}")
+        print(f"    {table.capitalize()} cluster throughput : {throughput:,.0f} rows/sec")
         print(f"    {table.capitalize()} latency ({RECORDS_PER_WORKER:,} rows/worker) — "
               f"p50={p50:.2f}s  p95={p95:.2f}s  p99={p99:.2f}s  "
               f"min={min(elapsed):.2f}s  avg={statistics.mean(elapsed):.2f}s  "
