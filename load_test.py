@@ -1,8 +1,10 @@
 import argparse
 import os
+import sys
 import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 
 from psycopg2.pool import ThreadedConnectionPool
 from dotenv import load_dotenv
@@ -16,7 +18,7 @@ ALL_TABLES = ["users", "projects", "tasks"]
 load_dotenv()
 
 # ── Knobs ──────────────────────────────────────────────────────────────────────
-WORKERS = 10           # concurrent DB connections
+WORKERS = 2           # concurrent DB connections
 RECORDS_PER_WORKER = 10_000  # rows each worker inserts per round
 PAGE_SIZE = 1_000      # rows per execute_values round-trip
 ROUNDS = 3             # number of sustained load waves
@@ -78,7 +80,7 @@ def print_round_stats(round_num: int, results: list[dict], tables: frozenset[str
     wall_clock = max(r["total_elapsed_s"] for r in results)
 
     print(f"\n  Round {round_num} results:")
-    print(f"    Workers    : {len(results)}")
+    print(f"    Workers    : {len(results):,}")
     print(f"    Wall-clock : {wall_clock:.2f}s")
 
     totals: dict[str, int] = {}
@@ -145,6 +147,19 @@ def parse_args() -> argparse.Namespace:
         metavar="TABLE",
         help=f"Tables to load-test. Choices: {ALL_TABLES}. Defaults to all.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=WORKERS,
+        metavar="N",
+        help=f"Number of concurrent DB connections (default: {WORKERS}).",
+    )
+    parser.add_argument(
+        "--output-file",
+        metavar="PATH",
+        default=None,
+        help="Append results to this file instead of printing to stdout.",
+    )
     return parser.parse_args()
 
 
@@ -152,6 +167,24 @@ def main():
     args = parse_args()
     tables = frozenset(args.tables)
 
+    _out_file = None
+    _original_stdout = sys.stdout
+    if args.output_file:
+        _out_file = open(args.output_file, "a", buffering=1)
+        sys.stdout = _out_file
+        print(f"\n{'=' * 60}")
+        print(f"Run started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"{'=' * 60}")
+
+    try:
+        _run(args, tables)
+    finally:
+        sys.stdout = _original_stdout
+        if _out_file is not None:
+            _out_file.close()
+
+
+def _run(args: argparse.Namespace, tables: frozenset[str]) -> None:
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
         raise RuntimeError(
@@ -159,28 +192,30 @@ def main():
             "Please add DATABASE_URL=<connection_string> to your .env file."
         )
 
+    workers = args.workers
+
     owner_ids, project_ids = fetch_fk_pools(dsn, tables)
 
     active = ", ".join(tables & frozenset(ALL_TABLES))
     print(f"Tables        : {active}")
-    print(f"Config        : {WORKERS} workers × {RECORDS_PER_WORKER:,} rows × {ROUNDS} rounds "
-          f"= {WORKERS * RECORDS_PER_WORKER * ROUNDS:,} total rows  |  page_size={PAGE_SIZE}")
+    print(f"Config        : {workers} workers × {RECORDS_PER_WORKER:,} rows × {ROUNDS} rounds "
+          f"= {workers * RECORDS_PER_WORKER * ROUNDS:,} total rows  |  page_size={PAGE_SIZE}")
     print("=" * 60)
 
-    db_pool = ThreadedConnectionPool(minconn=WORKERS, maxconn=WORKERS, dsn=dsn)
+    db_pool = ThreadedConnectionPool(minconn=workers, maxconn=workers, dsn=dsn)
 
     cumulative: dict[str, int] = {table: 0 for table in tables}
 
     try:
         for round_num in range(1, ROUNDS + 1):
-            print(f"\nRound {round_num}/{ROUNDS} — launching {WORKERS} workers...")
+            print(f"\nRound {round_num}/{ROUNDS} — launching {workers} workers...")
             round_results = []
 
-            with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
                     executor.submit(
                         insert_worker, db_pool, tables, owner_ids, project_ids): wid
-                    for wid in range(1, WORKERS + 1)
+                    for wid in range(1, workers + 1)
                 }
                 for future in as_completed(futures):
                     result = future.result()  # re-raises any worker exception
