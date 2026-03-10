@@ -1,86 +1,119 @@
+import argparse
 import os
 import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
 from dotenv import load_dotenv
 from db_utils import fetch_owner_ids, generate_projects, generate_users
 from insert_users import insert_users_records
 from insert_projects import insert_projects_records
 
+ALL_TABLES = ["users", "projects"]
+
 load_dotenv()
 
 # ── Knobs ──────────────────────────────────────────────────────────────────────
-WORKERS = 10           # concurrent DB connections
+WORKERS = 2           # concurrent DB connections
 RECORDS_PER_WORKER = 10_000  # rows each worker inserts per round
 PAGE_SIZE = 1_000      # rows per execute_values round-trip
 ROUNDS = 3             # number of sustained load waves
 OWNER_POOL_SIZE = 1_000
 # ───────────────────────────────────────────────────────────────────────────────
 
-def insert_worker(dsn: str, owner_ids: list, n: int, page_size: int) -> dict:
-    users = generate_users(n)
-    projects = generate_projects(owner_ids, n)
+def percentile(data: list[float], p: float) -> float:
+    data_sorted = sorted(data)
+    index = int(len(data_sorted) * p)
+    return data_sorted[index]
 
-    conn = psycopg2.connect(dsn)
+
+def insert_worker(
+    pool: ThreadedConnectionPool,
+    tables: frozenset[str],
+    owner_ids: list | None
+) -> dict:
+    n = RECORDS_PER_WORKER
+    page_size = PAGE_SIZE
+
+    result: dict = {"total_elapsed_s": 0.0}
+
+    users = generate_users(n) if "users" in tables else None
+    projects = generate_projects(owner_ids, n) if "projects" in tables else None
+
+    conn = pool.getconn()
     try:
         t0 = time.perf_counter()
 
         with conn:
             with conn.cursor() as cur:
+                if users is not None:
+                    t = time.perf_counter()
+                    insert_users_records(cur, users, page_size)
+                    result["users"] = {"rows": n, "elapsed_s": time.perf_counter() - t}
 
-                users_start = time.perf_counter()
-                insert_users_records(cur, users, page_size)
-                users_elapsed = time.perf_counter() - users_start
+                if projects is not None:
+                    t = time.perf_counter()
+                    insert_projects_records(cur, projects, page_size)
+                    result["projects"] = {"rows": n, "elapsed_s": time.perf_counter() - t}
 
-                projects_start = time.perf_counter()
-                insert_projects_records(cur, projects, page_size)
-                projects_elapsed = time.perf_counter() - projects_start
-
-        total_elapsed = time.perf_counter() - t0
+        result["total_elapsed_s"] = time.perf_counter() - t0
 
     finally:
-        conn.close()
+        pool.putconn(conn)
 
-    return {
-        "users_rows": n,
-        "users_elapsed_s": users_elapsed,
-        "projects_rows": n,
-        "projects_elapsed_s": projects_elapsed,
-        "total_elapsed_s": total_elapsed,
-    }
+    return result
 
 
-def print_round_stats(round_num: int, results: list[dict]) -> tuple:
-    users_elapsed = [r["users_elapsed_s"] for r in results]
-    projects_elapsed = [r["projects_elapsed_s"] for r in results]
-    total_users = sum(r["users_rows"] for r in results)
-    total_projects = sum(r["projects_rows"] for r in results)
+def print_round_stats(round_num: int, results: list[dict], tables: frozenset[str]) -> dict[str, int]:
     wall_clock = max(r["total_elapsed_s"] for r in results)
 
-    users_throughput = total_users / sum(users_elapsed)
-    projects_throughput = total_projects / sum(projects_elapsed)
-
     print(f"\n  Round {round_num} results:")
-    print(f"    Workers        : {len(results)}")
-    print(f"    Users inserted : {total_users:,}")
-    print(f"    Projects inserted : {total_projects:,}")
-    print(f"    Wall-clock     : {wall_clock:.2f}s")
-    print(f"    Users throughput    : {users_throughput:,.0f} rows/sec")
-    print(f"    Projects throughput : {projects_throughput:,.0f} rows/sec")
-    print(f"    Users elapsed — "
-        f"min={min(users_elapsed):.2f}s  "
-        f"avg={statistics.mean(users_elapsed):.2f}s  "
-        f"max={max(users_elapsed):.2f}s")
-    print(f"    Projects elapsed — "
-        f"min={min(projects_elapsed):.2f}s  "
-        f"avg={statistics.mean(projects_elapsed):.2f}s  "
-        f"max={max(projects_elapsed):.2f}s")
-    return total_users, total_projects
+    print(f"    Workers    : {len(results)}")
+    print(f"    Wall-clock : {wall_clock:.2f}s")
+
+    totals: dict[str, int] = {}
+
+    for table in ALL_TABLES:
+        if table not in tables:
+            continue
+
+        elapsed = [r[table]["elapsed_s"] for r in results]
+        total_rows = sum(r[table]["rows"] for r in results)
+        throughput = total_rows / sum(elapsed)
+        totals[table] = total_rows
+
+        p50 = percentile(elapsed, 0.50)
+        p95 = percentile(elapsed, 0.95)
+        p99 = percentile(elapsed, 0.99)
+
+        print(f"    {table.capitalize()} inserted  : {total_rows:,}")
+        print(f"    {table.capitalize()} throughput : {throughput:,.0f} rows/sec")
+        print(f"    {table.capitalize()} latency ({RECORDS_PER_WORKER:,} rows/worker) — "
+              f"p50={p50:.2f}s  p95={p95:.2f}s  p99={p99:.2f}s  "
+              f"min={min(elapsed):.2f}s  avg={statistics.mean(elapsed):.2f}s  "
+              f"max={max(elapsed):.2f}s")
+
+    return totals
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Lakebase load test")
+    parser.add_argument(
+        "--tables",
+        nargs="+",
+        choices=ALL_TABLES,
+        default=ALL_TABLES,
+        metavar="TABLE",
+        help=f"Tables to load-test. Choices: {ALL_TABLES}. Defaults to all.",
+    )
+    return parser.parse_args()
 
 
 def main():
+    args = parse_args()
+    tables = frozenset(args.tables)
+
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
         raise RuntimeError(
@@ -88,42 +121,53 @@ def main():
             "Please add DATABASE_URL=<connection_string> to your .env file."
         )
 
-    print("Fetching owner IDs from users table...")
-    owner_ids = fetch_owner_ids(dsn, OWNER_POOL_SIZE)
-    if not owner_ids:
-        raise RuntimeError(
-            "No users found in the database. "
-            "Run main.py first to populate the users table."
-        )
-    print(f"Owner pool ready: {len(owner_ids):,} user IDs\n")
-    print(f"Config: {WORKERS} workers × {RECORDS_PER_WORKER:,} rows × {ROUNDS} rounds "
+    owner_ids: list | None = None
+    if "projects" in tables:
+        print("Fetching owner IDs from users table...")
+        owner_ids = fetch_owner_ids(dsn, OWNER_POOL_SIZE)
+        if not owner_ids:
+            raise RuntimeError(
+                "No users found in the database. "
+                "Run insert_users.py first to populate the users table."
+            )
+        print(f"Owner pool ready: {len(owner_ids):,} user IDs\n")
+
+    active = ", ".join(tables & frozenset(ALL_TABLES))
+    print(f"Tables        : {active}")
+    print(f"Config        : {WORKERS} workers × {RECORDS_PER_WORKER:,} rows × {ROUNDS} rounds "
           f"= {WORKERS * RECORDS_PER_WORKER * ROUNDS:,} total rows  |  page_size={PAGE_SIZE}")
     print("=" * 60)
 
-    cumulative_users = 0
-    cumulative_projects = 0
-    overall_start = time.perf_counter()
+    db_pool = ThreadedConnectionPool(minconn=WORKERS, maxconn=WORKERS, dsn=dsn)
 
-    for round_num in range(1, ROUNDS + 1):
-        print(f"\nRound {round_num}/{ROUNDS} — launching {WORKERS} workers...")
-        round_results = []
+    cumulative: dict[str, int] = {table: 0 for table in tables}
 
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            futures = {
-                pool.submit(insert_worker, dsn, owner_ids, RECORDS_PER_WORKER, PAGE_SIZE): wid
-                for wid in range(1, WORKERS + 1)
-            }
-            for future in as_completed(futures):
-                result = future.result()  # re-raises any worker exception
-                round_results.append(result)
+    try:
+        for round_num in range(1, ROUNDS + 1):
+            print(f"\nRound {round_num}/{ROUNDS} — launching {WORKERS} workers...")
+            round_results = []
 
-        users, projects = print_round_stats(round_num, round_results)
-        cumulative_users += users
-        cumulative_projects += projects
+            with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+                futures = {
+                    executor.submit(
+                        insert_worker, db_pool, tables, owner_ids): wid
+                    for wid in range(1, WORKERS + 1)
+                }
+                for future in as_completed(futures):
+                    result = future.result()  # re-raises any worker exception
+                    round_results.append(result)
 
-    overall_elapsed = time.perf_counter() - overall_start
+            totals = print_round_stats(round_num, round_results, tables)
+            for table, count in totals.items():
+                cumulative[table] += count
+    finally:
+        db_pool.closeall()
+
     print("\n" + "=" * 60)
     print("Load test complete.")
+    print("Cumulative rows inserted:")
+    for table, count in cumulative.items():
+        print(f"  {table}: {count:,}")
 
 
 if __name__ == "__main__":
