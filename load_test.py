@@ -6,20 +6,22 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from psycopg2.pool import ThreadedConnectionPool
 from dotenv import load_dotenv
-from db_utils import fetch_owner_ids, generate_projects, generate_users
+from db_utils import fetch_owner_ids, fetch_project_ids, generate_projects, generate_tasks, generate_users
 from insert_users import insert_users_records
 from insert_projects import insert_projects_records
+from insert_tasks import insert_tasks_records
 
-ALL_TABLES = ["users", "projects"]
+ALL_TABLES = ["users", "projects", "tasks"]
 
 load_dotenv()
 
 # ── Knobs ──────────────────────────────────────────────────────────────────────
-WORKERS = 2           # concurrent DB connections
+WORKERS = 50           # concurrent DB connections
 RECORDS_PER_WORKER = 10_000  # rows each worker inserts per round
 PAGE_SIZE = 1_000      # rows per execute_values round-trip
 ROUNDS = 3             # number of sustained load waves
 OWNER_POOL_SIZE = 1_000
+PROJECT_POOL_SIZE = 1_000
 # ───────────────────────────────────────────────────────────────────────────────
 
 def percentile(data: list[float], p: float) -> float:
@@ -31,7 +33,8 @@ def percentile(data: list[float], p: float) -> float:
 def insert_worker(
     pool: ThreadedConnectionPool,
     tables: frozenset[str],
-    owner_ids: list | None
+    owner_ids: list | None,
+    project_ids: list | None,
 ) -> dict:
     n = RECORDS_PER_WORKER
     page_size = PAGE_SIZE
@@ -40,6 +43,7 @@ def insert_worker(
 
     users = generate_users(n) if "users" in tables else None
     projects = generate_projects(owner_ids, n) if "projects" in tables else None
+    tasks = generate_tasks(project_ids, n) if "tasks" in tables else None
 
     conn = pool.getconn()
     try:
@@ -56,6 +60,11 @@ def insert_worker(
                     t = time.perf_counter()
                     insert_projects_records(cur, projects, page_size)
                     result["projects"] = {"rows": n, "elapsed_s": time.perf_counter() - t}
+
+                if tasks is not None:
+                    t = time.perf_counter()
+                    insert_tasks_records(cur, tasks, page_size)
+                    result["tasks"] = {"rows": n, "elapsed_s": time.perf_counter() - t}
 
         result["total_elapsed_s"] = time.perf_counter() - t0
 
@@ -97,6 +106,35 @@ def print_round_stats(round_num: int, results: list[dict], tables: frozenset[str
     return totals
 
 
+def fetch_fk_pools(dsn: str, tables: frozenset[str]) -> tuple[list | None, list | None]:
+    owner_ids: list | None = None
+    if "projects" in tables:
+        print("Fetching owner IDs from users table...")
+        owner_ids = fetch_owner_ids(dsn, OWNER_POOL_SIZE)
+        if not owner_ids:
+            raise RuntimeError(
+                "No users found in the database. "
+                "Run insert_users.py first to populate the users table."
+            )
+        print(f"Owner pool ready: {len(owner_ids):,} user IDs")
+
+    project_ids: list | None = None
+    if "tasks" in tables:
+        print("Fetching project IDs from projects table...")
+        project_ids = fetch_project_ids(dsn, PROJECT_POOL_SIZE)
+        if not project_ids:
+            raise RuntimeError(
+                "No projects found in the database. "
+                "Run insert_projects.py first to populate the projects table."
+            )
+        print(f"Project pool ready: {len(project_ids):,} project IDs")
+
+    if owner_ids is not None or project_ids is not None:
+        print()
+
+    return owner_ids, project_ids
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Lakebase load test")
     parser.add_argument(
@@ -121,16 +159,7 @@ def main():
             "Please add DATABASE_URL=<connection_string> to your .env file."
         )
 
-    owner_ids: list | None = None
-    if "projects" in tables:
-        print("Fetching owner IDs from users table...")
-        owner_ids = fetch_owner_ids(dsn, OWNER_POOL_SIZE)
-        if not owner_ids:
-            raise RuntimeError(
-                "No users found in the database. "
-                "Run insert_users.py first to populate the users table."
-            )
-        print(f"Owner pool ready: {len(owner_ids):,} user IDs\n")
+    owner_ids, project_ids = fetch_fk_pools(dsn, tables)
 
     active = ", ".join(tables & frozenset(ALL_TABLES))
     print(f"Tables        : {active}")
@@ -150,7 +179,7 @@ def main():
             with ThreadPoolExecutor(max_workers=WORKERS) as executor:
                 futures = {
                     executor.submit(
-                        insert_worker, db_pool, tables, owner_ids): wid
+                        insert_worker, db_pool, tables, owner_ids, project_ids): wid
                     for wid in range(1, WORKERS + 1)
                 }
                 for future in as_completed(futures):
