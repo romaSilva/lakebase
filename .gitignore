@@ -11,3 +11,5 @@ wheels/
 
 # Local environment config (contains secrets)
 .env
+
+test-results/
